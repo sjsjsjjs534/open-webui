@@ -653,65 +653,127 @@ class SafePlaywrightURLLoader(PlaywrightURLLoader, RateLimitMixin, URLProcessing
 
         await route.fulfill(response=resp)
 
+    def _create_browser_sync(self, playwright):
+        # Use remote browser if ws_endpoint is provided, otherwise use local browser.
+        if self.playwright_ws_url:
+            return playwright.chromium.connect(self.playwright_ws_url)
+        return playwright.chromium.launch(headless=self.headless, proxy=self.proxy)
+
+    async def _create_browser(self, playwright):
+        # Use remote browser if ws_endpoint is provided, otherwise use local browser.
+        if self.playwright_ws_url:
+            return await playwright.chromium.connect(self.playwright_ws_url)
+        return await playwright.chromium.launch(headless=self.headless, proxy=self.proxy)
+
+    def _close_page_sync(self, page, url):
+        if page is None:
+            return
+
+        try:
+            page.close()
+        except Exception as e:
+            log.debug(f'Error closing Playwright page for {url}: {e}')
+
+    async def _close_page(self, page, url):
+        if page is None:
+            return
+
+        try:
+            await page.close()
+        except Exception as e:
+            log.debug(f'Error closing Playwright page for {url}: {e}')
+
+    def _close_browser_sync(self, browser):
+        if browser is None:
+            return
+
+        try:
+            browser.close()
+        except Exception as e:
+            log.debug(f'Error closing Playwright browser: {e}')
+
+    async def _close_browser(self, browser):
+        if browser is None:
+            return
+
+        try:
+            await browser.close()
+        except Exception as e:
+            log.debug(f'Error closing Playwright browser: {e}')
+
+    def _load_document_sync(self, browser, url):
+        page = None
+        try:
+            self._safe_process_url_sync(url)
+            page = browser.new_page()
+            page.route('**/*', self._intercept_navigation_sync)
+            response = page.goto(url, timeout=self.playwright_timeout)
+            if response is None:
+                raise ValueError(f'page.goto() returned None for url {url}')
+
+            text = self.evaluator.evaluate(page, browser, response)
+            metadata = {'source': url}
+            return Document(page_content=text, metadata=metadata)
+        finally:
+            self._close_page_sync(page, url)
+
+    async def _load_document(self, browser, url):
+        page = None
+        try:
+            await self._safe_process_url(url)
+            page = await browser.new_page()
+            await page.route('**/*', self._intercept_navigation)
+            response = await page.goto(url, timeout=self.playwright_timeout)
+            if response is None:
+                raise ValueError(f'page.goto() returned None for url {url}')
+
+            text = await self.evaluator.evaluate_async(page, browser, response)
+            metadata = {'source': url}
+            return Document(page_content=text, metadata=metadata)
+        finally:
+            await self._close_page(page, url)
+
     def lazy_load(self) -> Iterator[Document]:
         """Safely load URLs synchronously with support for remote browser."""
         from playwright.sync_api import sync_playwright
 
         with sync_playwright() as p:
-            # Use remote browser if ws_endpoint is provided, otherwise use local browser
-            if self.playwright_ws_url:
-                browser = p.chromium.connect(self.playwright_ws_url)
-            else:
-                browser = p.chromium.launch(headless=self.headless, proxy=self.proxy)
+            browser = None
+            try:
+                browser = self._create_browser_sync(p)
 
-            for url in self.urls:
-                try:
-                    self._safe_process_url_sync(url)
-                    page = browser.new_page()
-                    page.route('**/*', self._intercept_navigation_sync)
-                    response = page.goto(url, timeout=self.playwright_timeout)
-                    if response is None:
-                        raise ValueError(f'page.goto() returned None for url {url}')
-
-                    text = self.evaluator.evaluate(page, browser, response)
-                    metadata = {'source': url}
-                    yield Document(page_content=text, metadata=metadata)
-                except Exception as e:
-                    if self.continue_on_failure:
-                        log.exception(f'Error loading {url}: {e}')
-                        continue
-                    raise e
-            browser.close()
+                for url in self.urls:
+                    try:
+                        yield self._load_document_sync(browser, url)
+                    except Exception as e:
+                        if self.continue_on_failure:
+                            log.exception(f'Error loading {url}: {e}')
+                            continue
+                        else:
+                            raise
+            finally:
+                self._close_browser_sync(browser)
 
     async def alazy_load(self) -> AsyncIterator[Document]:
         """Safely load URLs asynchronously with support for remote browser."""
         from playwright.async_api import async_playwright
 
         async with async_playwright() as p:
-            # Use remote browser if ws_endpoint is provided, otherwise use local browser
-            if self.playwright_ws_url:
-                browser = await p.chromium.connect(self.playwright_ws_url)
-            else:
-                browser = await p.chromium.launch(headless=self.headless, proxy=self.proxy)
+            browser = None
+            try:
+                browser = await self._create_browser(p)
 
-            for url in self.urls:
-                try:
-                    await self._safe_process_url(url)
-                    page = await browser.new_page()
-                    await page.route('**/*', self._intercept_navigation)
-                    response = await page.goto(url, timeout=self.playwright_timeout)
-                    if response is None:
-                        raise ValueError(f'page.goto() returned None for url {url}')
-
-                    text = await self.evaluator.evaluate_async(page, browser, response)
-                    metadata = {'source': url}
-                    yield Document(page_content=text, metadata=metadata)
-                except Exception as e:
-                    if self.continue_on_failure:
-                        log.exception(f'Error loading {url}: {e}')
-                        continue
-                    raise e
-            await browser.close()
+                for url in self.urls:
+                    try:
+                        yield await self._load_document(browser, url)
+                    except Exception as e:
+                        if self.continue_on_failure:
+                            log.exception(f'Error loading {url}: {e}')
+                            continue
+                        else:
+                            raise
+            finally:
+                await self._close_browser(browser)
 
 
 class SafeWebBaseLoader(WebBaseLoader):
